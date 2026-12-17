@@ -3,6 +3,11 @@ const path = require("path");
 const http = require("http");
 const https = require("https");
 const { URL } = require("url");
+const {
+  applyCors,
+  corsMiddleware,
+  validateUrlAsync
+} = require("./security");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -11,22 +16,7 @@ const XTREAM_PATHS = ["/xtream-player"];
 
 app.disable("x-powered-by");
 app.set("trust proxy", true);
-
-app.use(function (req, res, next) {
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-  res.setHeader("Pragma", "no-cache");
-  res.setHeader("Expires", "0");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Range, Content-Type, Accept");
-
-  if (req.method === "OPTIONS") {
-    res.status(204).end();
-    return;
-  }
-
-  next();
-});
+app.use(corsMiddleware);
 
 app.get("/", function (req, res) {
   res.json({
@@ -42,39 +32,6 @@ function getPublicOrigin(req) {
   const host = req.get("host");
 
   return proto + "://" + host;
-}
-
-function isBlockedHost(hostname) {
-  const host = String(hostname || "").toLowerCase();
-
-  return (
-    host === "localhost" ||
-    host === "127.0.0.1" ||
-    host === "0.0.0.0" ||
-    host === "::1" ||
-    host.indexOf("10.") === 0 ||
-    host.indexOf("192.168.") === 0 ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-    /^169\.254\./.test(host)
-  );
-}
-
-function validateUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") {
-    throw new Error("URL is missing");
-  }
-
-  const parsed = new URL(rawUrl);
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Only HTTP and HTTPS links are allowed");
-  }
-
-  if (isBlockedHost(parsed.hostname)) {
-    throw new Error("This address is not allowed");
-  }
-
-  return parsed;
 }
 
 function absoluteUrl(baseUrl, targetUrl) {
@@ -109,67 +66,65 @@ function fetchText(rawUrl, callback, redirectCount) {
     return;
   }
 
-  let parsed;
-
-  try {
-    parsed = validateUrl(rawUrl);
-  } catch (error) {
-    callback(error);
-    return;
-  }
-
-  const client = parsed.protocol === "https:" ? https : http;
-
-  const request = client.get(
-    parsed,
-    {
-      headers: getRequestHeaders(parsed.toString()),
-      timeout: 25000
-    },
-    function (response) {
-      if (
-        response.statusCode >= 300 &&
-        response.statusCode < 400 &&
-        response.headers.location
-      ) {
-        const redirectUrl = new URL(response.headers.location, parsed).toString();
-        response.resume();
-        fetchText(redirectUrl, callback, redirectCount + 1);
-        return;
-      }
-
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        response.resume();
-        callback(new Error("Could not load the playlist. HTTP status: " + response.statusCode));
-        return;
-      }
-
-      let data = "";
-
-      response.setEncoding("utf8");
-
-      response.on("data", function (chunk) {
-        data += chunk;
-
-        if (data.length > 20 * 1024 * 1024) {
-          request.destroy();
-          callback(new Error("Playlist is too large"));
-        }
-      });
-
-      response.on("end", function () {
-        callback(null, data);
-      });
+  validateUrlAsync(rawUrl, function (validationError, parsed) {
+    if (validationError) {
+      callback(validationError);
+      return;
     }
-  );
 
-  request.on("timeout", function () {
-    request.destroy();
-    callback(new Error("Request timeout"));
-  });
+    const client = parsed.protocol === "https:" ? https : http;
 
-  request.on("error", function (error) {
-    callback(error);
+    const request = client.get(
+      parsed,
+      {
+        headers: getRequestHeaders(parsed.toString()),
+        timeout: 25000
+      },
+      function (response) {
+        if (
+          response.statusCode >= 300 &&
+          response.statusCode < 400 &&
+          response.headers.location
+        ) {
+          const redirectUrl = new URL(response.headers.location, parsed).toString();
+          response.resume();
+          fetchText(redirectUrl, callback, redirectCount + 1);
+          return;
+        }
+
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          response.resume();
+          callback(new Error("Could not load the playlist. HTTP status: " + response.statusCode));
+          return;
+        }
+
+        let data = "";
+
+        response.setEncoding("utf8");
+
+        response.on("data", function (chunk) {
+          data += chunk;
+
+          if (data.length > 20 * 1024 * 1024) {
+            request.destroy();
+            callback(new Error("Playlist is too large"));
+          }
+        });
+
+        response.on("end", function () {
+          callback(null, data);
+        });
+      }
+    );
+
+    request.on("timeout", function () {
+      request.destroy();
+      callback(new Error("Request timeout"));
+    });
+
+    request.on("error", function (error) {
+      callback(error);
+    });
   });
 }
 
@@ -320,155 +275,153 @@ function registerM3uRoutes(basePath) {
   });
 
   app.get(basePath + "/api/stream", function (req, res) {
-    let streamUrl;
+    validateUrlAsync(req.query.url, function (validationError, streamUrl) {
+      if (validationError) {
+        res.status(400).send("Invalid stream URL");
+        return;
+      }
 
-    try {
-      streamUrl = validateUrl(req.query.url);
-    } catch (error) {
-      res.status(400).send("Invalid stream URL");
-      return;
-    }
+      const streamUrlString = streamUrl.toString();
+      const client = streamUrl.protocol === "https:" ? https : http;
 
-    const streamUrlString = streamUrl.toString();
-    const client = streamUrl.protocol === "https:" ? https : http;
+      const request = client.get(
+        streamUrl,
+        {
+          headers: getRequestHeaders(streamUrlString, req),
+          timeout: 30000
+        },
+        function (response) {
+          if (
+            response.statusCode >= 300 &&
+            response.statusCode < 400 &&
+            response.headers.location
+          ) {
+            const redirectUrl = new URL(response.headers.location, streamUrl).toString();
+            response.resume();
+            res.redirect(makeProxyUrl(redirectUrl, req));
+            return;
+          }
 
-    const request = client.get(
-      streamUrl,
-      {
-        headers: getRequestHeaders(streamUrlString, req),
-        timeout: 30000
-      },
-      function (response) {
-        if (
-          response.statusCode >= 300 &&
-          response.statusCode < 400 &&
-          response.headers.location
-        ) {
-          const redirectUrl = new URL(response.headers.location, streamUrl).toString();
-          response.resume();
-          res.redirect(makeProxyUrl(redirectUrl, req));
-          return;
-        }
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            response.resume();
+            res.status(400).send("Stream error. HTTP status: " + response.statusCode);
+            return;
+          }
 
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          response.resume();
-          res.status(400).send("Stream error. HTTP status: " + response.statusCode);
-          return;
-        }
+          const contentType = response.headers["content-type"] || "";
+          const pathname = streamUrl.pathname.toLowerCase();
+          const lowerUrl = streamUrlString.toLowerCase();
 
-        const contentType = response.headers["content-type"] || "";
-        const pathname = streamUrl.pathname.toLowerCase();
-        const lowerUrl = streamUrlString.toLowerCase();
+          const looksLikePlaylistUrl =
+            contentType.indexOf("mpegurl") !== -1 ||
+            contentType.indexOf("application/vnd.apple.mpegurl") !== -1 ||
+            pathname.indexOf(".m3u8") !== -1 ||
+            pathname.indexOf(".m3u") !== -1 ||
+            lowerUrl.indexOf("m3u8") !== -1 ||
+            lowerUrl.indexOf("mode=hls") !== -1;
 
-        const looksLikePlaylistUrl =
-          contentType.indexOf("mpegurl") !== -1 ||
-          contentType.indexOf("application/vnd.apple.mpegurl") !== -1 ||
-          pathname.indexOf(".m3u8") !== -1 ||
-          pathname.indexOf(".m3u") !== -1 ||
-          lowerUrl.indexOf("m3u8") !== -1 ||
-          lowerUrl.indexOf("mode=hls") !== -1;
+          // Buffer a bit first so extensionless IPTV links that return M3U8 are rewritten.
+          let decided = false;
 
-        // Buffer a bit first so extensionless IPTV links that return M3U8 are rewritten.
-        let decided = false;
+          function sendAsPlaylist(initialText) {
+            let data = initialText || "";
 
-        function sendAsPlaylist(initialText) {
-          let data = initialText || "";
+            response.setEncoding("utf8");
 
-          response.setEncoding("utf8");
+            response.on("data", function (chunk) {
+              data += chunk;
+            });
 
-          response.on("data", function (chunk) {
-            data += chunk;
+            response.on("end", function () {
+              res.statusCode = 200;
+              res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+              applyCors(req, res);
+              res.send(rewriteHlsPlaylist(data, streamUrlString, req));
+            });
+          }
+
+          function sendAsBinary(initialBuffer) {
+            res.statusCode = response.statusCode;
+
+            if (contentType) {
+              res.setHeader("Content-Type", contentType);
+            } else if (pathname.indexOf(".ts") !== -1) {
+              res.setHeader("Content-Type", "video/mp2t");
+            } else if (pathname.indexOf(".m4s") !== -1 || pathname.indexOf(".mp4") !== -1) {
+              res.setHeader("Content-Type", "video/mp4");
+            } else if (pathname.indexOf(".aac") !== -1) {
+              res.setHeader("Content-Type", "audio/aac");
+            } else {
+              res.setHeader("Content-Type", "application/octet-stream");
+            }
+
+            if (response.headers["content-length"] && !initialBuffer) {
+              res.setHeader("Content-Length", response.headers["content-length"]);
+            }
+
+            if (response.headers["content-range"]) {
+              res.setHeader("Content-Range", response.headers["content-range"]);
+            }
+
+            if (response.headers["accept-ranges"]) {
+              res.setHeader("Accept-Ranges", response.headers["accept-ranges"]);
+            }
+
+            applyCors(req, res);
+
+            if (initialBuffer && initialBuffer.length) {
+              res.write(initialBuffer);
+            }
+
+            response.pipe(res);
+          }
+
+          if (looksLikePlaylistUrl) {
+            sendAsPlaylist("");
+            return;
+          }
+
+          response.on("data", function onFirst(chunk) {
+            if (decided) {
+              return;
+            }
+
+            decided = true;
+            response.removeListener("data", onFirst);
+
+            const preview = Buffer.isBuffer(chunk)
+              ? chunk.toString("utf8", 0, Math.min(chunk.length, 64))
+              : String(chunk).slice(0, 64);
+
+            if (preview.indexOf("#EXTM3U") === 0 || preview.indexOf("#EXT-X-") === 0) {
+              sendAsPlaylist(preview.length === chunk.length ? preview : Buffer.from(chunk).toString("utf8"));
+              return;
+            }
+
+            sendAsBinary(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
           });
 
           response.on("end", function () {
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.send(rewriteHlsPlaylist(data, streamUrlString, req));
+            if (!decided && !res.headersSent) {
+              res.status(400).send("Empty stream response");
+            }
           });
         }
+      );
 
-        function sendAsBinary(initialBuffer) {
-          res.statusCode = response.statusCode;
+      request.on("timeout", function () {
+        request.destroy();
 
-          if (contentType) {
-            res.setHeader("Content-Type", contentType);
-          } else if (pathname.indexOf(".ts") !== -1) {
-            res.setHeader("Content-Type", "video/mp2t");
-          } else if (pathname.indexOf(".m4s") !== -1 || pathname.indexOf(".mp4") !== -1) {
-            res.setHeader("Content-Type", "video/mp4");
-          } else if (pathname.indexOf(".aac") !== -1) {
-            res.setHeader("Content-Type", "audio/aac");
-          } else {
-            res.setHeader("Content-Type", "application/octet-stream");
-          }
-
-          if (response.headers["content-length"] && !initialBuffer) {
-            res.setHeader("Content-Length", response.headers["content-length"]);
-          }
-
-          if (response.headers["content-range"]) {
-            res.setHeader("Content-Range", response.headers["content-range"]);
-          }
-
-          if (response.headers["accept-ranges"]) {
-            res.setHeader("Accept-Ranges", response.headers["accept-ranges"]);
-          }
-
-          res.setHeader("Access-Control-Allow-Origin", "*");
-
-          if (initialBuffer && initialBuffer.length) {
-            res.write(initialBuffer);
-          }
-
-          response.pipe(res);
+        if (!res.headersSent) {
+          res.status(408).send("Stream timeout");
         }
+      });
 
-        if (looksLikePlaylistUrl) {
-          sendAsPlaylist("");
-          return;
+      request.on("error", function () {
+        if (!res.headersSent) {
+          res.status(400).send("Stream proxy error");
         }
-
-        response.on("data", function onFirst(chunk) {
-          if (decided) {
-            return;
-          }
-
-          decided = true;
-          response.removeListener("data", onFirst);
-
-          const preview = Buffer.isBuffer(chunk)
-            ? chunk.toString("utf8", 0, Math.min(chunk.length, 64))
-            : String(chunk).slice(0, 64);
-
-          if (preview.indexOf("#EXTM3U") === 0 || preview.indexOf("#EXT-X-") === 0) {
-            sendAsPlaylist(preview.length === chunk.length ? preview : Buffer.from(chunk).toString("utf8"));
-            return;
-          }
-
-          sendAsBinary(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        });
-
-        response.on("end", function () {
-          if (!decided && !res.headersSent) {
-            res.status(400).send("Empty stream response");
-          }
-        });
-      }
-    );
-
-    request.on("timeout", function () {
-      request.destroy();
-
-      if (!res.headersSent) {
-        res.status(408).send("Stream timeout");
-      }
-    });
-
-    request.on("error", function () {
-      if (!res.headersSent) {
-        res.status(400).send("Stream proxy error");
-      }
+      });
     });
   });
 }
@@ -566,184 +519,180 @@ function fetchJson(rawUrl, callback, redirectCount) {
     return;
   }
 
-  let parsed;
-
-  try {
-    parsed = validateUrl(rawUrl);
-  } catch (error) {
-    callback(error);
-    return;
-  }
-
-  const client = parsed.protocol === "https:" ? https : http;
-
-  const request = client.get(
-    parsed,
-    {
-      headers: getRequestHeaders(parsed.toString()),
-      timeout: 30000
-    },
-    function (response) {
-      if (
-        response.statusCode >= 300 &&
-        response.statusCode < 400 &&
-        response.headers.location
-      ) {
-        const redirectUrl = new URL(response.headers.location, parsed).toString();
-        response.resume();
-        fetchJson(redirectUrl, callback, redirectCount + 1);
-        return;
-      }
-
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        response.resume();
-        callback(new Error("Xtream API error. HTTP status: " + response.statusCode));
-        return;
-      }
-
-      let data = "";
-
-      response.setEncoding("utf8");
-
-      response.on("data", function (chunk) {
-        data += chunk;
-
-        if (data.length > 30 * 1024 * 1024) {
-          request.destroy();
-          callback(new Error("Xtream response is too large"));
-        }
-      });
-
-      response.on("end", function () {
-        try {
-          callback(null, JSON.parse(data));
-        } catch (error) {
-          callback(new Error("Xtream server returned invalid JSON"));
-        }
-      });
+  validateUrlAsync(rawUrl, function (validationError, parsed) {
+    if (validationError) {
+      callback(validationError);
+      return;
     }
-  );
 
-  request.on("timeout", function () {
-    request.destroy();
-    callback(new Error("Xtream API timeout"));
-  });
+    const client = parsed.protocol === "https:" ? https : http;
 
-  request.on("error", function (error) {
-    callback(error);
-  });
-}
+    const request = client.get(
+      parsed,
+      {
+        headers: getRequestHeaders(parsed.toString()),
+        timeout: 30000
+      },
+      function (response) {
+        if (
+          response.statusCode >= 300 &&
+          response.statusCode < 400 &&
+          response.headers.location
+        ) {
+          const redirectUrl = new URL(response.headers.location, parsed).toString();
+          response.resume();
+          fetchJson(redirectUrl, callback, redirectCount + 1);
+          return;
+        }
 
-function streamRemoteUrl(rawUrl, req, res, errorPrefix) {
-  let streamUrl;
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          response.resume();
+          callback(new Error("Xtream API error. HTTP status: " + response.statusCode));
+          return;
+        }
 
-  try {
-    streamUrl = validateUrl(rawUrl);
-  } catch (error) {
-    res.status(400).send("Invalid stream URL.");
-    return;
-  }
-
-  const streamUrlString = streamUrl.toString();
-  const client = streamUrl.protocol === "https:" ? https : http;
-
-  const request = client.get(
-    streamUrl,
-    {
-      headers: getRequestHeaders(streamUrlString, req),
-      timeout: 30000
-    },
-    function (response) {
-      if (
-        response.statusCode >= 300 &&
-        response.statusCode < 400 &&
-        response.headers.location
-      ) {
-        const redirectUrl = new URL(response.headers.location, streamUrl).toString();
-        response.resume();
-        res.redirect(xtreamMakeProxyUrl(redirectUrl, req));
-        return;
-      }
-
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        response.resume();
-        res.status(400).send((errorPrefix || "Stream error") + ". HTTP status: " + response.statusCode);
-        return;
-      }
-
-      const contentType = response.headers["content-type"] || "";
-      const pathname = streamUrl.pathname.toLowerCase();
-
-      const isPlaylist =
-        contentType.indexOf("mpegurl") !== -1 ||
-        contentType.indexOf("application/vnd.apple.mpegurl") !== -1 ||
-        pathname.indexOf(".m3u8") !== -1 ||
-        pathname.indexOf(".m3u") !== -1 ||
-        streamUrlString.toLowerCase().indexOf("m3u8") !== -1;
-
-      if (isPlaylist) {
         let data = "";
 
         response.setEncoding("utf8");
 
         response.on("data", function (chunk) {
           data += chunk;
+
+          if (data.length > 30 * 1024 * 1024) {
+            request.destroy();
+            callback(new Error("Xtream response is too large"));
+          }
         });
 
         response.on("end", function () {
-          res.statusCode = 200;
-          res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-          res.setHeader("Access-Control-Allow-Origin", "*");
-          res.send(xtreamRewriteHlsPlaylist(data, streamUrlString, req));
+          try {
+            callback(null, JSON.parse(data));
+          } catch (error) {
+            callback(new Error("Xtream server returned invalid JSON"));
+          }
         });
-
-        return;
       }
+    );
 
-      res.statusCode = response.statusCode;
+    request.on("timeout", function () {
+      request.destroy();
+      callback(new Error("Xtream API timeout"));
+    });
 
-      if (contentType) {
-        res.setHeader("Content-Type", contentType);
-      } else if (pathname.indexOf(".ts") !== -1) {
-        res.setHeader("Content-Type", "video/mp2t");
-      } else if (pathname.indexOf(".m4s") !== -1 || pathname.indexOf(".mp4") !== -1) {
-        res.setHeader("Content-Type", "video/mp4");
-      } else if (pathname.indexOf(".aac") !== -1) {
-        res.setHeader("Content-Type", "audio/aac");
-      } else {
-        res.setHeader("Content-Type", "application/octet-stream");
-      }
-
-      if (response.headers["content-length"]) {
-        res.setHeader("Content-Length", response.headers["content-length"]);
-      }
-
-      if (response.headers["content-range"]) {
-        res.setHeader("Content-Range", response.headers["content-range"]);
-      }
-
-      if (response.headers["accept-ranges"]) {
-        res.setHeader("Accept-Ranges", response.headers["accept-ranges"]);
-      }
-
-      res.setHeader("Access-Control-Allow-Origin", "*");
-
-      response.pipe(res);
-    }
-  );
-
-  request.on("timeout", function () {
-    request.destroy();
-
-    if (!res.headersSent) {
-      res.status(408).send("Stream timeout");
-    }
+    request.on("error", function (error) {
+      callback(error);
+    });
   });
+}
 
-  request.on("error", function () {
-    if (!res.headersSent) {
-      res.status(400).send("Stream proxy error");
+function streamRemoteUrl(rawUrl, req, res, errorPrefix) {
+  validateUrlAsync(rawUrl, function (validationError, streamUrl) {
+    if (validationError) {
+      res.status(400).send("Invalid stream URL.");
+      return;
     }
+
+    const streamUrlString = streamUrl.toString();
+    const client = streamUrl.protocol === "https:" ? https : http;
+
+    const request = client.get(
+      streamUrl,
+      {
+        headers: getRequestHeaders(streamUrlString, req),
+        timeout: 30000
+      },
+      function (response) {
+        if (
+          response.statusCode >= 300 &&
+          response.statusCode < 400 &&
+          response.headers.location
+        ) {
+          const redirectUrl = new URL(response.headers.location, streamUrl).toString();
+          response.resume();
+          res.redirect(xtreamMakeProxyUrl(redirectUrl, req));
+          return;
+        }
+
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          response.resume();
+          res.status(400).send((errorPrefix || "Stream error") + ". HTTP status: " + response.statusCode);
+          return;
+        }
+
+        const contentType = response.headers["content-type"] || "";
+        const pathname = streamUrl.pathname.toLowerCase();
+
+        const isPlaylist =
+          contentType.indexOf("mpegurl") !== -1 ||
+          contentType.indexOf("application/vnd.apple.mpegurl") !== -1 ||
+          pathname.indexOf(".m3u8") !== -1 ||
+          pathname.indexOf(".m3u") !== -1 ||
+          streamUrlString.toLowerCase().indexOf("m3u8") !== -1;
+
+        if (isPlaylist) {
+          let data = "";
+
+          response.setEncoding("utf8");
+
+          response.on("data", function (chunk) {
+            data += chunk;
+          });
+
+          response.on("end", function () {
+            res.statusCode = 200;
+            res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+            applyCors(req, res);
+            res.send(xtreamRewriteHlsPlaylist(data, streamUrlString, req));
+          });
+
+          return;
+        }
+
+        res.statusCode = response.statusCode;
+
+        if (contentType) {
+          res.setHeader("Content-Type", contentType);
+        } else if (pathname.indexOf(".ts") !== -1) {
+          res.setHeader("Content-Type", "video/mp2t");
+        } else if (pathname.indexOf(".m4s") !== -1 || pathname.indexOf(".mp4") !== -1) {
+          res.setHeader("Content-Type", "video/mp4");
+        } else if (pathname.indexOf(".aac") !== -1) {
+          res.setHeader("Content-Type", "audio/aac");
+        } else {
+          res.setHeader("Content-Type", "application/octet-stream");
+        }
+
+        if (response.headers["content-length"]) {
+          res.setHeader("Content-Length", response.headers["content-length"]);
+        }
+
+        if (response.headers["content-range"]) {
+          res.setHeader("Content-Range", response.headers["content-range"]);
+        }
+
+        if (response.headers["accept-ranges"]) {
+          res.setHeader("Accept-Ranges", response.headers["accept-ranges"]);
+        }
+
+        applyCors(req, res);
+
+        response.pipe(res);
+      }
+    );
+
+    request.on("timeout", function () {
+      request.destroy();
+
+      if (!res.headersSent) {
+        res.status(408).send("Stream timeout");
+      }
+    });
+
+    request.on("error", function () {
+      if (!res.headersSent) {
+        res.status(400).send("Stream proxy error");
+      }
+    });
   });
 }
 
@@ -760,40 +709,38 @@ function registerXtreamRoutes(basePath) {
       return;
     }
 
-    let parsedDns;
-
-    try {
-      parsedDns = validateUrl(dns);
-    } catch (error) {
-      res.status(400).json({
-        error: "Invalid DNS / server URL."
-      });
-      return;
-    }
-
-    const cleanServer = parsedDns.protocol + "//" + parsedDns.host;
-    const categoriesUrl = buildXtreamApiUrl(cleanServer, username, password, "get_live_categories");
-    const streamsUrl = buildXtreamApiUrl(cleanServer, username, password, "get_live_streams");
-
-    fetchJson(categoriesUrl, function (categoriesError, categories) {
-      if (categoriesError) {
+    validateUrlAsync(dns, function (validationError, parsedDns) {
+      if (validationError) {
         res.status(400).json({
-          error: categoriesError.message || "Could not load Xtream categories."
+          error: "Invalid DNS / server URL."
         });
         return;
       }
 
-      fetchJson(streamsUrl, function (streamsError, channels) {
-        if (streamsError) {
+      const cleanServer = parsedDns.protocol + "//" + parsedDns.host;
+      const categoriesUrl = buildXtreamApiUrl(cleanServer, username, password, "get_live_categories");
+      const streamsUrl = buildXtreamApiUrl(cleanServer, username, password, "get_live_streams");
+
+      fetchJson(categoriesUrl, function (categoriesError, categories) {
+        if (categoriesError) {
           res.status(400).json({
-            error: streamsError.message || "Could not load Xtream channels."
+            error: categoriesError.message || "Could not load Xtream categories."
           });
           return;
         }
 
-        res.json({
-          categories: Array.isArray(categories) ? categories : [],
-          channels: Array.isArray(channels) ? channels : []
+        fetchJson(streamsUrl, function (streamsError, channels) {
+          if (streamsError) {
+            res.status(400).json({
+              error: streamsError.message || "Could not load Xtream channels."
+            });
+            return;
+          }
+
+          res.json({
+            categories: Array.isArray(categories) ? categories : [],
+            channels: Array.isArray(channels) ? channels : []
+          });
         });
       });
     });
@@ -811,26 +758,24 @@ function registerXtreamRoutes(basePath) {
       return;
     }
 
-    let cleanServer;
+    validateUrlAsync(dns, function (validationError, parsedDns) {
+      if (validationError) {
+        res.status(400).send("Invalid DNS / server URL.");
+        return;
+      }
 
-    try {
-      const parsedDns = validateUrl(dns);
-      cleanServer = parsedDns.protocol + "//" + parsedDns.host;
-    } catch (error) {
-      res.status(400).send("Invalid DNS / server URL.");
-      return;
-    }
+      const cleanServer = parsedDns.protocol + "//" + parsedDns.host;
+      let streamUrlString;
 
-    let streamUrlString;
+      try {
+        streamUrlString = buildXtreamStreamUrl(cleanServer, username, password, streamId, ext);
+      } catch (error) {
+        res.status(400).send(error.message || "Invalid stream.");
+        return;
+      }
 
-    try {
-      streamUrlString = buildXtreamStreamUrl(cleanServer, username, password, streamId, ext);
-    } catch (error) {
-      res.status(400).send(error.message || "Invalid stream.");
-      return;
-    }
-
-    streamRemoteUrl(streamUrlString, req, res, "Xtream stream error");
+      streamRemoteUrl(streamUrlString, req, res, "Xtream stream error");
+    });
   });
 
   app.get(basePath + "/api/xtream/stream-url", function (req, res) {

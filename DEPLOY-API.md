@@ -14,6 +14,16 @@ The players on GitHub Pages already point to `https://future-players-api.onrende
 
 **Note:** On Render's free plan the API sleeps after inactivity. The first request may take up to 60 seconds.
 
+## Security defaults
+
+The API rejects private / link-local / metadata IPs after DNS resolution, rate-limits clients (default 180 requests/minute), and only allows CORS from `https://denislopdev.github.io` plus local preview origins.
+
+Optional Render environment variables:
+
+- `ALLOWED_ORIGINS` — comma-separated origins (overrides the default allowlist)
+- `RATE_LIMIT_PER_MIN` — max requests per client IP per minute (default `180`)
+
+
 ## M3U player without API
 
 The M3U player on GitHub Pages can load playlists through a public CORS proxy even before the API is deployed. Xtream Codes requires the API.
